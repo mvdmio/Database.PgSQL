@@ -141,6 +141,8 @@ db copy --from prod --to local
 - **Queries and commands** through Dapper, with `snake_case` to `PascalCase` column mapping and PostgreSQL-typed
   parameters
 - **Transactions**, either around a delegate or driven explicitly with an isolation level
+- **A hook on each pooled connection**: override one member of `DatabaseConnection` to run a statement, such as a
+  row-level security `set_config`, every time the instance takes a connection from the pool
 - **Bulk operations** built on PostgreSQL binary `COPY`: bulk insert, streaming copy, upsert, insert-or-skip,
   temp-table staging, and table-to-table copy across connections
 - **Generated repositories**: annotate a table definition and get typed CRUD, lookups by primary key and unique column,

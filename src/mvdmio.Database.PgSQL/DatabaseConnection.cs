@@ -175,7 +175,20 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
          if (_openConnection is not null)
             return false;
 
-         _openConnection = _datasource.OpenConnection();
+         var connection = _datasource.OpenConnection();
+
+         try
+         {
+            OnConnectionOpened(connection);
+         }
+         catch
+         {
+            connection.Close();
+            connection.Dispose();
+            throw;
+         }
+
+         _openConnection = connection;
 
          return true;
       }
@@ -204,7 +217,20 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
          if (_openConnection is not null)
             return false;
 
-         _openConnection = await _datasource.OpenConnectionAsync(ct);
+         var connection = await _datasource.OpenConnectionAsync(ct);
+
+         try
+         {
+            await OnConnectionOpenedAsync(connection, ct);
+         }
+         catch
+         {
+            await connection.CloseAsync();
+            await connection.DisposeAsync();
+            throw;
+         }
+
+         _openConnection = connection;
 
          return true;
       }
@@ -214,6 +240,41 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
       }
    }
 #pragma warning restore CS8774
+
+   /// <summary>
+   ///    Runs each time this instance takes a connection from the pool, after the connection is open and before any statement of the caller runs on it.
+   ///    Override it to run setup statements, such as <c>SELECT set_config('app.tenant_id', '42', false)</c>.
+   ///    It does not run again while the instance holds the connection, for example during a transaction.
+   ///    Called by <see cref="Open"/> and by <see cref="Wait(string)"/> and its overloads.
+   ///    When it throws, the connection returns to the pool and the instance stays closed.
+   /// </summary>
+   /// <param name="connection">The open connection. Run the statements on this connection.</param>
+   /// <remarks>
+   ///    Do not call back into this <see cref="DatabaseConnection"/>. <see cref="Open"/> holds the connection lock while this runs, so a call back waits on itself.
+   ///    <see cref="Wait(string)"/> holds no lock, but a call back takes a second connection from the pool, which on a pool of one waits for the first.
+   /// </remarks>
+   protected virtual void OnConnectionOpened(NpgsqlConnection connection)
+   {
+   }
+
+   /// <summary>
+   ///    Runs each time this instance takes a connection from the pool, after the connection is open and before any statement of the caller runs on it.
+   ///    Override it to run setup statements, such as <c>SELECT set_config('app.tenant_id', '42', false)</c>.
+   ///    It does not run again while the instance holds the connection, for example during a transaction.
+   ///    Called by <see cref="OpenAsync"/> and by <see cref="WaitAsync(string, CancellationToken)"/> and its overloads.
+   ///    When it throws, the connection returns to the pool and the instance stays closed.
+   /// </summary>
+   /// <param name="connection">The open connection. Run the statements on this connection.</param>
+   /// <param name="ct">The cancellation token of the call that took the connection.</param>
+   /// <returns>A task that completes when the setup statements have run.</returns>
+   /// <remarks>
+   ///    Do not call back into this <see cref="DatabaseConnection"/>. <see cref="OpenAsync"/> holds the connection lock while this runs, so a call back waits on itself.
+   ///    <see cref="WaitAsync(string, CancellationToken)"/> holds no lock, but a call back takes a second connection from the pool, which on a pool of one waits for the first.
+   /// </remarks>
+   protected virtual Task OnConnectionOpenedAsync(NpgsqlConnection connection, CancellationToken ct)
+   {
+      return Task.CompletedTask;
+   }
 
    /// <summary>
    ///    Manually close the connection. This is useful when you want to keep the connection open for multiple operations.
@@ -558,6 +619,7 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
       try
       {
+         OnConnectionOpened(notificationConnection);
          notificationConnection.Execute($"LISTEN {channel}");
          notificationConnection.Wait();
       }
@@ -579,6 +641,7 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
       try
       {
+         OnConnectionOpened(notificationConnection);
          notificationConnection.Execute($"LISTEN {channel}");
          return notificationConnection.Wait(timeout);
       }
@@ -600,6 +663,7 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
       try
       {
+         await OnConnectionOpenedAsync(notificationConnection, ct);
          await notificationConnection.ExecuteAsync($"LISTEN {channel}");
          await notificationConnection.WaitAsync(ct);
       }
@@ -625,6 +689,7 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
       try
       {
+         await OnConnectionOpenedAsync(notificationConnection, ct);
          await notificationConnection.ExecuteAsync($"LISTEN {channel}");
          return await notificationConnection.WaitAsync(timeout, ct);
       }

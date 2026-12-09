@@ -166,6 +166,59 @@ connections can be told apart from the host program's in `pg_stat_activity`.
 Connections from the factory do not dispose the shared data source, so disposing one does not affect the others.
 Dispose the factory only after everything using its connections has finished.
 
+### Running Code On Each Pooled Connection
+
+A `DatabaseConnection` takes a connection from the pool for each call made outside a transaction and returns it
+afterwards. PostgreSQL state set on that connection, such as a `set_config` value for row-level security, is cleared when
+the connection returns to the pool. To set it on every checkout, subclass `DatabaseConnection` and override
+`OnConnectionOpened` and `OnConnectionOpenedAsync`:
+
+```csharp
+public sealed class TenantDatabaseConnection : DatabaseConnection
+{
+   private readonly ITenantContext _tenant;
+
+   public TenantDatabaseConnection(NpgsqlDataSource dataSource, ITenantContext tenant)
+      : base(dataSource)
+   {
+      _tenant = tenant;
+   }
+
+   protected override void OnConnectionOpened(NpgsqlConnection connection)
+   {
+      using var command = new NpgsqlCommand("SELECT set_config('app.tenant_id', @tenant, false)", connection);
+      command.Parameters.AddWithValue("tenant", _tenant.Id.ToString());
+      command.ExecuteNonQuery();
+   }
+
+   protected override async Task OnConnectionOpenedAsync(NpgsqlConnection connection, CancellationToken ct)
+   {
+      await using var command = new NpgsqlCommand("SELECT set_config('app.tenant_id', @tenant, false)", connection);
+      command.Parameters.AddWithValue("tenant", _tenant.Id.ToString());
+      await command.ExecuteNonQueryAsync(ct);
+   }
+}
+```
+
+The library calls the member each time the instance takes a connection from the pool, after the connection is open and
+before any statement of yours runs on it. The synchronous member runs for `Open()` and the synchronous calls, and the
+asynchronous member, with the token of the call, for `OpenAsync()` and the asynchronous calls. Both default to doing
+nothing.
+
+- It runs once per checkout. A transaction takes one connection, so it runs once for `BeginTransactionAsync`, every
+  statement and `CommitTransactionAsync`. A call made while the instance already holds a connection, because you called
+  `Open()` or `OpenAsync()` or a transaction is active, does not run it again.
+- It covers every call that takes a connection: `Open`, `OpenAsync`, every Dapper, bulk, management and `Linq` call, and
+  the `Wait` and `WaitAsync` overloads, where it runs before `LISTEN`.
+- When it throws, the connection goes back to the pool and the instance stays closed. `Open()` and `OpenAsync()` throw
+  the exception itself. Every other call throws it as the inner exception of a `QueryException`. The next call opens a
+  new connection and runs the hook again.
+- Run the statements on the `connection` you are handed. Do not call back into the same `DatabaseConnection`: `Open`
+  and `OpenAsync` hold the instance's connection lock while the hook runs, so a call back waits on itself, and a call
+  back from a `Wait` hook takes a second connection from the pool, which on a pool of one waits for the first.
+
+The library only runs your code. It never configures row-level security itself.
+
 ### Dependency Injection
 
 ```csharp
