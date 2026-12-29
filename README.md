@@ -141,6 +141,8 @@ db copy --from prod --to local
 - **Queries and commands** through Dapper, with `snake_case` to `PascalCase` column mapping and PostgreSQL-typed
   parameters
 - **Transactions**, either around a delegate or driven explicitly with an isolation level
+- **Code that runs after the commit**: `RunAfterCommitAsync` holds a callback until the outermost transaction has
+  committed, and drops it on a rollback
 - **A hook on each pooled connection**: override one member of `DatabaseConnection` to run a statement, such as a
   row-level security `set_config`, every time the instance takes a connection from the pool
 - **Bulk operations** built on PostgreSQL binary `COPY`: bulk insert, streaming copy, upsert, insert-or-skip,

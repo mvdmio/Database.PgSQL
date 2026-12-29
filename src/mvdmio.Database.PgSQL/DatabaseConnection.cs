@@ -43,6 +43,7 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
    public DatabaseConnectionInfo Info { get; }
 
    private bool _transactionOpenedConnection;
+   private List<Func<Task>> _afterCommitCallbacks = [];
    internal NpgsqlTransaction? Transaction { get; private set; }
 
    /// <summary>
@@ -102,6 +103,8 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
          if (_disposed)
             return;
 
+         _afterCommitCallbacks.Clear();
+
          await Linq.DisposeAsync();
 
          if (_openConnection is not null)
@@ -136,6 +139,8 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
       {
          if (_disposed)
             return;
+
+         _afterCommitCallbacks.Clear();
 
          Linq.Dispose();
 
@@ -392,60 +397,40 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
    /// <summary>
    ///    Commits the transaction. Must be called after <see cref="BeginTransaction" />.
+   ///    Then runs the callbacks added with <see cref="RunAfterCommitAsync" />, one after another in the order they were added,
+   ///    and blocks until they finish.
    /// </summary>
+   /// <remarks>
+   ///    The callbacks run after the commit succeeded and after a connection that the transaction opened is closed.
+   ///    Blocking can last for good on a thread that a callback needs, such as a UI thread. Use <see cref="CommitTransactionAsync" /> there.
+   ///    A callback that throws does not undo the commit and does not stop the others. After all have run, the first exception reaches the caller
+   ///    and each later one goes to <see cref="System.Diagnostics.Trace" />. A callback whose failure must not reach the caller handles its own errors.
+   /// </remarks>
    /// <exception cref="InvalidOperationException">Thrown when no transaction is active.</exception>
    /// <exception cref="ObjectDisposedException">Thrown when the connection has been disposed.</exception>
    public void CommitTransaction()
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
-
-      _connectionLock.Wait();
-
-      try
-      {
-         if (Transaction is null)
-            throw new InvalidOperationException("No transaction active");
-
-         Transaction.Commit();
-         Transaction.Dispose();
-         Transaction = null;
-      }
-      finally
-      {
-         _connectionLock.Release();
-
-         if (_transactionOpenedConnection)
-            Close();
-      }
+      AfterCommitCallbacks.Run(CommitAndTakeCallbacks());
    }
 
    /// <summary>
    ///    Commits the transaction. Must be called after <see cref="BeginTransaction" />.
+   ///    Then runs the callbacks added with <see cref="RunAfterCommitAsync" />, one after another in the order they were added.
    /// </summary>
+   /// <param name="ct">
+   ///    An optional token to cancel the commit. Once the commit has succeeded, the callbacks run whatever the token says.
+   /// </param>
+   /// <returns>A task that completes when the transaction is committed and the callbacks have run.</returns>
+   /// <remarks>
+   ///    The callbacks run after the commit succeeded and after a connection that the transaction opened is closed.
+   ///    A callback that throws does not undo the commit and does not stop the others. After all have run, the first exception reaches the caller
+   ///    and each later one goes to <see cref="System.Diagnostics.Trace" />. A callback whose failure must not reach the caller handles its own errors.
+   /// </remarks>
    /// <exception cref="InvalidOperationException">Thrown when no transaction is active.</exception>
    /// <exception cref="ObjectDisposedException">Thrown when the connection has been disposed.</exception>
    public async Task CommitTransactionAsync(CancellationToken ct = default)
    {
-      ObjectDisposedException.ThrowIf(_disposed, this);
-
-      await _connectionLock.WaitAsync(ct);
-
-      try
-      {
-         if (Transaction is null)
-            throw new InvalidOperationException("No transaction active");
-
-         await Transaction.CommitAsync(ct);
-         await Transaction.DisposeAsync();
-         Transaction = null;
-      }
-      finally
-      {
-         _connectionLock.Release();
-
-         if (_transactionOpenedConnection)
-            await CloseAsync(ct);
-      }
+      await AfterCommitCallbacks.RunAsync(await CommitAndTakeCallbacksAsync(ct));
    }
 
    /// <summary>
@@ -470,6 +455,7 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
          }
          finally
          {
+            _afterCommitCallbacks.Clear();
             Transaction.Dispose();
             Transaction = null;
          }
@@ -505,6 +491,7 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
          }
          finally
          {
+            _afterCommitCallbacks.Clear();
             await Transaction.DisposeAsync();
             Transaction = null;
          }
@@ -519,17 +506,74 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
    }
 
    /// <summary>
+   ///    Runs the callback once the writes of the open transaction are stored. With a transaction open on this instance,
+   ///    the call returns at once and the callback waits for the outermost commit. With no open transaction, the callback runs at once.
+   /// </summary>
+   /// <param name="callback">The code to run. It can use this connection, for queries and for a new transaction.</param>
+   /// <param name="ct">
+   ///    An optional token to cancel the call before the callback is added or run. It is not passed to the callback and does not drop an added one.
+   /// </param>
+   /// <returns>A task that completes when the callback is added or, with no open transaction, when the callback has run.</returns>
+   /// <remarks>
+   ///    <para>
+   ///       After the commit, the callbacks run one after another, in the order they were added. A rollback or disposing the connection drops them.
+   ///       A commit that fails does not drop them, the rollback that follows it does. A callback that adds another one with no transaction open
+   ///       runs that one at once, before the callbacks that are still waiting.
+   ///    </para>
+   ///    <para>
+   ///       When a statement failed in the transaction and the error was caught, the server rolls the transaction back at the commit, which
+   ///       itself does not throw. The callbacks are dropped then too. To find this, a commit with callbacks waiting first runs <c>SELECT 1</c>.
+   ///    </para>
+   ///    <para>
+   ///       A callback that throws does not undo the commit and does not stop the others. After all have run, the first exception reaches the code
+   ///       that committed and each later one goes to <see cref="System.Diagnostics.Trace" />. A callback whose failure must not reach that code
+   ///       handles its own errors. With no open transaction, the exception reaches the caller of this method.
+   ///    </para>
+   /// </remarks>
+   /// <exception cref="ArgumentNullException">Thrown when the callback is null.</exception>
+   /// <exception cref="ObjectDisposedException">Thrown when the connection has been disposed.</exception>
+   /// <exception cref="OperationCanceledException">Thrown when the token is cancelled before the callback is added or run.</exception>
+   public async Task RunAfterCommitAsync(Func<Task> callback, CancellationToken ct = default)
+   {
+      ArgumentNullException.ThrowIfNull(callback);
+      ObjectDisposedException.ThrowIf(_disposed, this);
+
+      await _connectionLock.WaitAsync(ct);
+
+      try
+      {
+         if (Transaction is not null)
+         {
+            _afterCommitCallbacks.Add(callback);
+            return;
+         }
+      }
+      finally
+      {
+         _connectionLock.Release();
+      }
+
+      await callback.Invoke();
+   }
+
+   /// <summary>
    ///   Execute the given action in a transaction. If the action fails, the transaction will be rolled back.
    /// </summary>
+   /// <remarks>
+   ///    After the commit, the callbacks added with <see cref="RunAfterCommitAsync" /> run as they do for <see cref="CommitTransaction" />,
+   ///    which can block for good on a thread that a callback needs, such as a UI thread. Use <see cref="InTransactionAsync(Func{Task})" /> there.
+   /// </remarks>
    public void InTransaction(Action action)
    {
       var transactionStarted = BeginTransaction();
+      List<Func<Task>> callbacks = [];
+
       try
       {
          action.Invoke();
 
          if (transactionStarted)
-            CommitTransaction();
+            callbacks = CommitAndTakeCallbacks();
       }
       catch
       {
@@ -546,21 +590,28 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
          throw;
       }
+
+      AfterCommitCallbacks.Run(callbacks);
    }
 
    /// <summary>
    ///   Execute the given action in a transaction. If the action fails, the transaction will be rolled back.
    /// </summary>
+   /// <remarks>
+   ///    After the commit, the callbacks added with <see cref="RunAfterCommitAsync" /> run as they do for <see cref="CommitTransactionAsync" />.
+   ///    An exception of a callback reaches the caller and leaves the commit in place.
+   /// </remarks>
    public async Task InTransactionAsync(Func<Task> action)
    {
       var transactionStarted = await BeginTransactionAsync();
+      List<Func<Task>> callbacks = [];
 
       try
       {
          await action.Invoke();
 
          if (transactionStarted)
-            await CommitTransactionAsync();
+            callbacks = await CommitAndTakeCallbacksAsync();
       }
       catch
       {
@@ -577,23 +628,29 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
          throw;
       }
+
+      await AfterCommitCallbacks.RunAsync(callbacks);
    }
 
    /// <summary>
    ///   Execute the given action in a transaction. If the action fails, the transaction will be rolled back.
    /// </summary>
+   /// <remarks>
+   ///    After the commit, the callbacks added with <see cref="RunAfterCommitAsync" /> run as they do for <see cref="CommitTransactionAsync" />.
+   ///    An exception of a callback reaches the caller and leaves the commit in place.
+   /// </remarks>
    public async Task<T> InTransactionAsync<T>(Func<Task<T>> action)
    {
       var transactionStarted = await BeginTransactionAsync();
+      List<Func<Task>> callbacks = [];
+      T result;
 
       try
       {
-         var result = await action.Invoke();
+         result = await action.Invoke();
 
          if (transactionStarted)
-            await CommitTransactionAsync();
-
-         return result;
+            callbacks = await CommitAndTakeCallbacksAsync();
       }
       catch
       {
@@ -610,6 +667,10 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
 
          throw;
       }
+
+      await AfterCommitCallbacks.RunAsync(callbacks);
+
+      return result;
    }
 
    /// <inheritdoc cref="NpgsqlConnection.Wait()"/>
@@ -794,6 +855,73 @@ public class DatabaseConnection : IDisposable, IAsyncDisposable
          if (connectionOpened)
             await CloseAsync();
       }
+   }
+
+   private List<Func<Task>> CommitAndTakeCallbacks()
+   {
+      ObjectDisposedException.ThrowIf(_disposed, this);
+
+      _connectionLock.Wait();
+
+      try
+      {
+         if (Transaction is null)
+            throw new InvalidOperationException("No transaction active");
+
+         if (_afterCommitCallbacks.Count > 0 && AbortedTransaction.Detect(Transaction))
+            _afterCommitCallbacks.Clear();
+
+         Transaction.Commit();
+         var callbacks = TakeAfterCommitCallbacks();
+         Transaction.Dispose();
+         Transaction = null;
+
+         return callbacks;
+      }
+      finally
+      {
+         _connectionLock.Release();
+
+         if (_transactionOpenedConnection)
+            Close();
+      }
+   }
+
+   private async Task<List<Func<Task>>> CommitAndTakeCallbacksAsync(CancellationToken ct = default)
+   {
+      ObjectDisposedException.ThrowIf(_disposed, this);
+
+      await _connectionLock.WaitAsync(ct);
+
+      try
+      {
+         if (Transaction is null)
+            throw new InvalidOperationException("No transaction active");
+
+         if (_afterCommitCallbacks.Count > 0 && await AbortedTransaction.DetectAsync(Transaction, ct))
+            _afterCommitCallbacks.Clear();
+
+         await Transaction.CommitAsync(ct);
+         var callbacks = TakeAfterCommitCallbacks();
+         await Transaction.DisposeAsync();
+         Transaction = null;
+
+         return callbacks;
+      }
+      finally
+      {
+         _connectionLock.Release();
+
+         if (_transactionOpenedConnection)
+            await CloseAsync();
+      }
+   }
+
+   private List<Func<Task>> TakeAfterCommitCallbacks()
+   {
+      var callbacks = _afterCommitCallbacks;
+      _afterCommitCallbacks = [];
+      return callbacks;
    }
 
    private static NpgsqlDataSource BuildDataSource(string connectionString, Action<NpgsqlDataSourceBuilder> builderAction)

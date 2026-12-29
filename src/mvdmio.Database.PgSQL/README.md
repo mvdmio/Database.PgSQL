@@ -388,6 +388,40 @@ above, or the rollback error replaces the exception that made you roll back.
 
 `BeginTransactionAsync` returns `true` when it started a transaction and `false` when one was already open.
 
+### Running Code After the Commit
+
+Code that tells others about a write, such as asking open pages to reload, must not run before the write is stored.
+`RunAfterCommitAsync` waits for the commit, also from inside a nested `InTransactionAsync` call whose outer
+transaction someone else opened:
+
+```csharp
+await db.InTransactionAsync(async () =>
+{
+   await db.Dapper.ExecuteAsync("INSERT INTO orders (total) VALUES (99.95)");
+   await db.RunAfterCommitAsync(() => notifier.OrdersChangedAsync());
+});
+```
+
+- Inside a transaction, the call returns at once and the callback runs after the outermost transaction commits.
+- With no open transaction, the callback runs at once, and the returned task completes when the callback does.
+- After a rollback, a failed commit that is rolled back, or disposing the connection with its transaction open, the
+  callback never runs.
+- When a statement failed in the transaction and your code caught the error, PostgreSQL rolls the transaction back at
+  the commit, although the commit itself does not throw. The callback does not run then either. To find this, a commit
+  with callbacks waiting first runs `SELECT 1`.
+- Several callbacks run one after another, in the order in which they were added.
+- A callback can use the same connection, for queries and for a new transaction. A callback that adds another one
+  with no transaction open runs it at once, before the callbacks that are still waiting.
+- A callback that throws does not undo the commit, and the other callbacks still run. After that, the first exception
+  reaches the code that committed. Each later one is written to `System.Diagnostics.Trace`. A callback whose failure
+  must not reach the committing code handles its own errors.
+
+`CommitTransaction` and `InTransaction` run the callbacks too and block until they finish. That can block for good on a
+thread that a callback needs, such as a UI thread, so use `CommitTransactionAsync` or `InTransactionAsync` there.
+The `CancellationToken` of `CommitTransactionAsync` covers the commit only: once it has succeeded, the callbacks run.
+The optional token of `RunAfterCommitAsync` cancels the call before the callback is added or run. It is not passed to
+the callback and does not drop one that was added.
+
 ## Bulk Operations
 
 Bulk methods take a column-to-value mapping, so your model does not have to mirror the table:
